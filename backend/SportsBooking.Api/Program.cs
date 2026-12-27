@@ -3,10 +3,12 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
+using Npgsql;
 using SportsBooking.Api.Data;
 using SportsBooking.Api.Infrastructure;
 using SportsBooking.Api.Modules.Bookings.Services;
 using SportsBooking.Api.Workers;
+using SportsBooking.Api.Modules.Administration.Services;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -18,17 +20,29 @@ if (!string.IsNullOrWhiteSpace(port))
     builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 }
 
-var connectionString = builder.Configuration.GetConnectionString("Default")
-    ?? "Host=localhost;Port=5432;Database=sportsbooking;Username=postgres;Password=postgres123";
-var jwtKey = builder.Configuration["Jwt:Key"]
-    ?? "CHANGE_THIS_DEVELOPMENT_KEY_TO_A_LONG_RANDOM_SECRET_123456789";
+var rawConnectionString = builder.Configuration.GetConnectionString("Default");
+var jwtKey = builder.Configuration["Jwt:Key"];
 var jwtIssuer = builder.Configuration["Jwt:Issuer"] ?? "SportsBooking";
 
-builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseNpgsql(connectionString));
+if (builder.Environment.IsProduction())
+{
+    if (string.IsNullOrWhiteSpace(rawConnectionString))
+        throw new InvalidOperationException("Missing ConnectionStrings__Default environment variable.");
+    if (string.IsNullOrWhiteSpace(jwtKey) || jwtKey.Length < 32)
+        throw new InvalidOperationException("Jwt__Key must be configured with a secret of at least 32 characters.");
+}
+else
+{
+    rawConnectionString ??= "Host=localhost;Port=5432;Database=sportsbooking;Username=postgres;Password=postgres123";
+    jwtKey ??= "LOCAL_DEVELOPMENT_ONLY_CHANGE_THIS_KEY_1234567890";
+}
+
+var connectionString = NormalizePostgresConnectionString(rawConnectionString!);
+builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connectionString));
 
 builder.Services.AddSingleton(new TokenService(jwtKey, jwtIssuer));
 builder.Services.AddScoped<BookingService>();
+builder.Services.AddScoped<MaintenanceService>();
 
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
@@ -94,8 +108,9 @@ builder.Services.AddCors(options =>
         policy.WithOrigins(origins).AllowAnyHeader().AllowAnyMethod());
 });
 
-builder.Services.AddHostedService<BookingExpirationWorker>();
-builder.Services.AddHostedService<OutboxDispatcherWorker>();
+builder.Services.AddScoped<MaintenanceService>();
+builder.Services.AddScoped<BookingService>();
+
 
 var app = builder.Build();
 
@@ -118,28 +133,71 @@ app.MapGet("/", () => Results.Ok(new
 
 app.Run();
 
+static string NormalizePostgresConnectionString(string value)
+{
+    // Neon commonly provides a postgres:// URI. Npgsql expects its key/value format.
+    if (!value.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase) &&
+        !value.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
+        return value;
+
+    var uri = new Uri(value);
+    var userInfo = uri.UserInfo.Split(':', 2);
+    if (userInfo.Length != 2)
+        throw new InvalidOperationException("Invalid PostgreSQL URI: username/password are missing.");
+
+    var builder = new NpgsqlConnectionStringBuilder
+    {
+        Host = uri.Host,
+        Port = uri.IsDefaultPort ? 5432 : uri.Port,
+        Username = Uri.UnescapeDataString(userInfo[0]),
+        Password = Uri.UnescapeDataString(userInfo[1]),
+        Database = uri.AbsolutePath.TrimStart('/'),
+        SslMode = SslMode.Require
+    };
+    return builder.ConnectionString;
+}
+
+
 static async Task InitializeDatabaseAsync(WebApplication app)
 {
     const int maxAttempts = 12;
+
     for (var attempt = 1; attempt <= maxAttempts; attempt++)
     {
         try
         {
             await using var scope = app.Services.CreateAsyncScope();
-            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-            await db.Database.EnsureCreatedAsync();
-            await SeedData.InitializeAsync(db);
-            app.Logger.LogInformation("Database initialized successfully.");
+
+            var db = scope.ServiceProvider
+                .GetRequiredService<AppDbContext>();
+
+            // Áp dụng các Migration vào Neon PostgreSQL
+            await db.Database.MigrateAsync();
+
+            // Chỉ khởi tạo dữ liệu một lần
+            await SeedData.InitializeAsync(
+                db,
+                seedDemoUsers: app.Environment.IsDevelopment());
+
+            app.Logger.LogInformation(
+                "Database migrations and seeding completed.");
+
             return;
         }
         catch (Exception ex) when (attempt < maxAttempts)
         {
-            app.Logger.LogWarning(ex, "Database is not ready. Retry {Attempt}/{MaxAttempts}.", attempt, maxAttempts);
+            app.Logger.LogWarning(
+                ex,
+                "Database is not ready. Retry {Attempt}/{MaxAttempts}.",
+                attempt,
+                maxAttempts);
+
             await Task.Delay(TimeSpan.FromSeconds(3));
         }
     }
 
-    throw new InvalidOperationException("Không thể kết nối hoặc khởi tạo PostgreSQL sau nhiều lần thử.");
+    throw new InvalidOperationException(
+        "Cannot connect to or initialize PostgreSQL.");
 }
 
 public partial class Program { }

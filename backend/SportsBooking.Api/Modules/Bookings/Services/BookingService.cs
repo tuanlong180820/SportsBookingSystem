@@ -84,14 +84,37 @@ public class BookingService(
         await using var transaction = await db.Database.BeginTransactionAsync();
         try
         {
-            // Giải phóng bản ghi HELD đã hết hạn trước khi tạo lượt giữ chỗ mới.
+            // Lấy Booking ID của các lượt giữ chỗ đã hết hạn.
+            var expiredBookingIds = await db.SlotReservations
+                .Where(x => x.CourtId == request.CourtId &&
+                            x.BookingDate == request.BookingDate &&
+                            x.SlotId == request.SlotId &&
+                            x.Status == ReservationStatuses.Held &&
+                            x.ExpiresAt <= now)
+                .Select(x => x.BookingId)
+                .ToListAsync();
+
+            // Giải phóng các lượt giữ chỗ hết hạn.
             await db.SlotReservations
                 .Where(x => x.CourtId == request.CourtId &&
                             x.BookingDate == request.BookingDate &&
                             x.SlotId == request.SlotId &&
                             x.Status == ReservationStatuses.Held &&
                             x.ExpiresAt <= now)
-                .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.Status, ReservationStatuses.Expired));
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.Status, ReservationStatuses.Expired)
+                    .SetProperty(x => x.ExpiresAt, (DateTime?)null));
+
+            // Đồng bộ trạng thái Booking tương ứng.
+            if (expiredBookingIds.Count > 0)
+            {
+                await db.Bookings
+                    .Where(x => expiredBookingIds.Contains(x.Id) &&
+                                x.Status == BookingStatuses.Held)
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(x => x.Status, BookingStatuses.Expired)
+                        .SetProperty(x => x.HoldExpiresAt, (DateTime?)null));
+            }
 
             db.Bookings.Add(booking);
             db.SlotReservations.Add(new SlotReservation
@@ -111,7 +134,7 @@ public class BookingService(
                 EventType = "BOOKING_HELD",
                 Payload = JsonSerializer.Serialize(new NotificationPayload(
                     userId, "Đã giữ chỗ thành công",
-                    $"Yêu cầu {booking.Code} được giữ trong 5 phút. Vui lòng hoàn tất thanh toán mô phỏng.")),
+                    $"Yêu cầu {booking.Code} được giữ trong {Math.Clamp(holdMinutes, 1, 30)} phút. Vui lòng hoàn tất thanh toán mô phỏng.")),
                 CreatedAt = now
             });
             await db.SaveChangesAsync();
@@ -142,23 +165,46 @@ public class BookingService(
         return items.Select(Map).ToList();
     }
 
+
     public async Task<(BookingDto? Data, string? Error)> ConfirmMockPaymentAsync(
         Guid bookingId, Guid userId, bool canManage)
     {
-        var booking = await db.Bookings.FirstOrDefaultAsync(x => x.Id == bookingId);
-        if (booking is null) return (null, "Không tìm thấy lượt đặt sân.");
-        if (!canManage && booking.UserId != userId) return (null, "Bạn không có quyền thanh toán lượt đặt này.");
+        await using var transaction = await db.Database.BeginTransactionAsync();
+
+        // Khóa dòng Booking để tuần tự hóa thanh toán và hủy sân.
+        var booking = await db.Bookings
+            .FromSqlInterpolated($"""
+            SELECT *
+            FROM "bookings"."Bookings"
+            WHERE "Id" = {bookingId}
+            FOR UPDATE
+            """)
+            .FirstOrDefaultAsync();
+
+        if (booking is null)
+            return (null, "Không tìm thấy lượt đặt sân.");
+
+        if (!canManage && booking.UserId != userId)
+            return (null, "Bạn không có quyền thanh toán lượt đặt này.");
+
         if (booking.Status == BookingStatuses.Confirmed)
         {
+            await transaction.CommitAsync();
             var already = await GetBookingEntityAsync(bookingId);
             return (already is null ? null : Map(already), null);
         }
-        if (booking.Status != BookingStatuses.Held || booking.HoldExpiresAt <= DateTime.UtcNow)
-            return (null, "Lượt giữ chỗ đã hết hạn hoặc không còn ở trạng thái chờ thanh toán.");
 
-        await using var transaction = await db.Database.BeginTransactionAsync();
         var now = DateTime.UtcNow;
 
+        if (booking.Status != BookingStatuses.Held ||
+            booking.HoldExpiresAt is null ||
+            booking.HoldExpiresAt <= now)
+        {
+            await transaction.RollbackAsync();
+            return (null, "Lượt giữ chỗ đã hết hạn hoặc không còn ở trạng thái chờ thanh toán.");
+        }
+
+        // Chỉ xác nhận Reservation còn HELD và chưa hết hạn.
         var changed = await db.SlotReservations
             .Where(x => x.BookingId == bookingId &&
                         x.Status == ReservationStatuses.Held &&
@@ -170,11 +216,12 @@ public class BookingService(
         if (changed == 0)
         {
             await transaction.RollbackAsync();
-            return (null, "Không thể xác nhận vì lượt giữ chỗ đã hết hạn hoặc khung giờ không còn hợp lệ.");
+            return (null, "Không thể xác nhận vì lượt giữ chỗ đã hết hạn hoặc không còn hợp lệ.");
         }
 
         booking.Status = BookingStatuses.Confirmed;
         booking.HoldExpiresAt = null;
+
         db.Payments.Add(new Payment
         {
             BookingId = bookingId,
@@ -184,11 +231,13 @@ public class BookingService(
             ProviderTransactionId = $"MOCK-{Guid.NewGuid():N}",
             CreatedAt = now
         });
+
         db.OutboxMessages.Add(new OutboxMessage
         {
             EventType = "BOOKING_CONFIRMED",
             Payload = JsonSerializer.Serialize(new NotificationPayload(
-                booking.UserId, "Đặt sân thành công",
+                booking.UserId,
+                "Đặt sân thành công",
                 $"Lịch đặt {booking.Code} đã được xác nhận. Chúc bạn có buổi chơi vui vẻ!")),
             CreatedAt = now
         });
@@ -200,21 +249,45 @@ public class BookingService(
         return (confirmed is null ? null : Map(confirmed), null);
     }
 
-    public async Task<(bool Success, string? Error)> CancelAsync(Guid bookingId, Guid userId, bool canManage)
-    {
-        var booking = await db.Bookings.FirstOrDefaultAsync(x => x.Id == bookingId);
-        if (booking is null) return (false, "Không tìm thấy lượt đặt sân.");
-        if (!canManage && booking.UserId != userId) return (false, "Bạn không có quyền hủy lượt đặt này.");
-        if (booking.Status is BookingStatuses.Cancelled or BookingStatuses.Expired or BookingStatuses.Failed)
-            return (false, "Lượt đặt này đã kết thúc, không thể hủy.");
 
+
+    public async Task<(bool Success, string? Error)> CancelAsync(
+        Guid bookingId, Guid userId, bool canManage)
+    {
         await using var transaction = await db.Database.BeginTransactionAsync();
+
+        // Khóa Booking để tránh xung đột với thao tác thanh toán.
+        var booking = await db.Bookings
+            .FromSqlInterpolated($"""
+            SELECT *
+            FROM "bookings"."Bookings"
+            WHERE "Id" = {bookingId}
+            FOR UPDATE
+            """)
+            .FirstOrDefaultAsync();
+
+        if (booking is null)
+            return (false, "Không tìm thấy lượt đặt sân.");
+
+        if (!canManage && booking.UserId != userId)
+            return (false, "Bạn không có quyền hủy lượt đặt này.");
+
+        if (booking.Status is BookingStatuses.Cancelled
+            or BookingStatuses.Expired
+            or BookingStatuses.Failed)
+        {
+            return (false, "Lượt đặt này đã kết thúc, không thể hủy.");
+        }
+
+        var now = DateTime.UtcNow;
+
         booking.Status = BookingStatuses.Cancelled;
         booking.HoldExpiresAt = null;
 
         await db.SlotReservations
             .Where(x => x.BookingId == bookingId &&
-                        (x.Status == ReservationStatuses.Held || x.Status == ReservationStatuses.Confirmed))
+                        (x.Status == ReservationStatuses.Held ||
+                         x.Status == ReservationStatuses.Confirmed))
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Status, ReservationStatuses.Cancelled)
                 .SetProperty(x => x.ExpiresAt, (DateTime?)null));
@@ -223,15 +296,18 @@ public class BookingService(
         {
             EventType = "BOOKING_CANCELLED",
             Payload = JsonSerializer.Serialize(new NotificationPayload(
-                booking.UserId, "Lịch đặt đã được hủy",
+                booking.UserId,
+                "Lịch đặt đã được hủy",
                 $"Lượt đặt {booking.Code} đã được hủy.")),
-            CreatedAt = DateTime.UtcNow
+            CreatedAt = now
         });
 
         await db.SaveChangesAsync();
         await transaction.CommitAsync();
+
         return (true, null);
     }
+
 
     private IQueryable<Booking> QueryBookings() =>
         db.Bookings
