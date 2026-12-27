@@ -72,12 +72,7 @@ function AuthScreen({ onLogin }) {
               {mode === "login" ? "Đăng ký ngay" : "Đăng nhập"}
             </button>
           </div>
-          <div className="demo-hint">
-            <b>Tài khoản demo</b>
-            <span>Khách hàng: customer@sports.local / Customer@123</span>
-            <span>Quản lý: manager@sports.local / Manager@123</span>
-            <span>Quản trị: admin@sports.local / Admin@123</span>
-          </div>
+          
         </div>
       </section>
     </main>
