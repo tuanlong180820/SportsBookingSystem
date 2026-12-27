@@ -1,0 +1,24 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SportsBooking.Api", "backend\SportsBooking.Api\SportsBooking.Api.csproj", "{B38A43C2-55CB-4E31-8C22-45C6B61E8A31}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SportsBooking.Tests", "backend\SportsBooking.Tests\SportsBooking.Tests.csproj", "{C1A8F4B3-2E8D-4A1D-9E9A-0F7E2A1C4B22}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B38A43C2-55CB-4E31-8C22-45C6B61E8A31}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B38A43C2-55CB-4E31-8C22-45C6B61E8A31}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B38A43C2-55CB-4E31-8C22-45C6B61E8A31}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B38A43C2-55CB-4E31-8C22-45C6B61E8A31}.Release|Any CPU.Build.0 = Release|Any CPU
+		{C1A8F4B3-2E8D-4A1D-9E9A-0F7E2A1C4B22}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C1A8F4B3-2E8D-4A1D-9E9A-0F7E2A1C4B22}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C1A8F4B3-2E8D-4A1D-9E9A-0F7E2A1C4B22}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C1A8F4B3-2E8D-4A1D-9E9A-0F7E2A1C4B22}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal
